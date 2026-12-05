@@ -22,7 +22,4 @@ data class Seat(
     @JoinColumn(name = "seat_type_id", nullable = false)
     val seatType: SeatType,
 
-    @Column(name = "state", nullable = false)
-    var state: Int = 0,
-
     )

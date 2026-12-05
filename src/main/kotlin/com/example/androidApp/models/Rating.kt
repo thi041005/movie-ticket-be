@@ -14,7 +14,7 @@ data class Rating(
     @JoinColumn(name = "user_id")
     val user: User,
 
-    @OneToOne
+    @ManyToOne
     @JoinColumn(name = "movie_id")
     val movie: Movie,
 
