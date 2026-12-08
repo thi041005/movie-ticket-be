@@ -127,10 +127,6 @@ class ShowtimeService(
         )
     }
 
-    /**
-     * Hai suất chiếu phải cách nhau ít nhất 15 phút.
-     * endTime là thời điểm kết thúc phim thực tế.
-     */
     private fun hasConflict(
         startTime: LocalDateTime,
         endTime: LocalDateTime,

@@ -34,9 +34,8 @@ class Movie {
     @Column(nullable = false, length = 255)
     var poster: String = ""
 
-    @Column(nullable = false, length = 255)
+    @Column(name = "movie_cast", nullable = false, length = 255)
     var cast: String = ""
-
     @Column(nullable = false, length = 255)
     var trailer: String = ""
 
