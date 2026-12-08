@@ -146,7 +146,6 @@ class BookingService(
 
             BookingSeat(
                 seat = seat,
-                showtime = showtime,
                 booking = null,
                 price = seat.seatType.price
             )
