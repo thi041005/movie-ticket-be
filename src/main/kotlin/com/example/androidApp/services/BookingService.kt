@@ -33,6 +33,8 @@ class BookingService(
     private val seatRepository: SeatRepository,
     private val bookingSeatRepository: BookingSeatRepository,
     private val ticketRepository: TicketRepository,
+    private val seatEventPublisher: SeatEventPublisher,
+    private val seatHoldRepo: SeatHoldRepo,
     private val cloudinary: Cloudinary,
     private val bookingCode: BookingCode,
     @Value("\${payment.bank-code}") private val bankCode: String,
@@ -44,18 +46,37 @@ class BookingService(
         return this.expiresAt?.isBefore(LocalDateTime.now()) ?: true
     }
 
+    @Transactional
     fun cancelBooking(bookingId: Int, userId: Int): Boolean {
-        val booking = bookingRepository.findById(bookingId).orElseThrow { Exception("Không tim thấy booking") }
-        if (booking.user.id != userId) throw Exception("Không tim thấy booking")
 
-        return if (booking.status == 0) {
-            bookingRepository.delete(booking)
-            println("Hủy thanh toán thành công")
-            true
-        } else {
-            println("Hủy thanh toán thất bại ")
-            false
+        val showtimeId = bookingRepository.findShowtimeId(bookingId)
+            ?: throw IllegalArgumentException("Booking không tồn tại")
+
+        showtimeRepository.findByIdForUpdate(showtimeId)
+            ?: throw IllegalArgumentException("Showtime không tồn tại")
+
+        val booking = bookingRepository.findByIdForUpdate(bookingId)
+            ?: throw IllegalArgumentException("Không tìm thấy booking")
+
+        if (booking.user.id != userId) {
+            throw IllegalArgumentException("Không có quyền hủy booking")
         }
+
+        if (booking.status != BookingStatus.PENDING) {
+            return false
+        }
+
+        booking.status = BookingStatus.CANCELLED
+
+        bookingSeatRepository.findByBookingId(bookingId).forEach {
+            seatEventPublisher.publishAfterCommit(
+                showtimeId,
+                it.seat.id,
+                SeatState.AVAILABLE.code,
+                userId
+            )
+        }
+        return true
     }
 
     fun generateVietQRUrl(total: Double, info: String): String {
@@ -64,26 +85,74 @@ class BookingService(
         return "$base/$bankCode-$accountNumber-print.png?amount=${total.toLong()}&addInfo=$addInfo"
     }
 
+
     @Transactional
     fun createBooking(request: BookingRequest): BookingResponse {
-        val user = userRepository.findById(request.userId).orElseThrow { Exception("không tìm thấy người dùng") }
 
-        // Khóa suất chiếu: các yêu cầu đặt cùng suất chạy tuần tự nên không thể đặt trùng ghế
-        val showtime =
-            showtimeRepository.findByIdForUpdate(request.showtimeId) ?: throw Exception("không tìm thấy suất chiếu")
+        val user = userRepository.findById(request.userId)
+            .orElseThrow { Exception("Không tìm thấy người dùng") }
 
-        val seatIds = request.seatIds.map { it.toInt() }.distinct()
+        // 1. Khóa suất chiếu
+        val showtime = showtimeRepository
+            .findByIdForUpdate(request.showtimeId)
+            ?: throw Exception("Không tìm thấy suất chiếu")
 
-        if (bookingSeatRepository.findTakenSeatIds(request.showtimeId, seatIds, LocalDateTime.now())
-                .isNotEmpty()
-        ) throw Exception("Ghế đã có người đặt")
+        val seatIds = request.seatIds
+            .map { it.toInt() }
+            .distinct()
 
-        val bookingSeats = seatIds.map { seatId ->
-            val seat = seatRepository.findById(seatId).orElseThrow { Exception(" không tìm thấy ghế $seatId") }
-            BookingSeat(seat = seat, showtime = showtime, booking = null, price = seat.seatType.price)
+        require(seatIds.isNotEmpty()) {
+            "Vui lòng chọn ít nhất một ghế"
         }
 
-        val total = bookingSeats.sumOf { it.price.toDouble() }    // server tự tính, bỏ qua request.total
+        val now = LocalDateTime.now()
+
+        // 2. Không cho đặt ghế người khác đang giữ tạm
+        seatIds.forEach { seatId ->
+            val hold = seatHoldRepo
+                .findSeatHoldBySeatIdAndShowtimeId(
+                    seatId,
+                    request.showtimeId
+                )
+
+            if (hold != null &&
+                hold.holdTime.isAfter(now) &&
+                hold.userId != request.userId
+            ) {
+                throw IllegalStateException(
+                    "Ghế $seatId đang được người khác giữ"
+                )
+            }
+        }
+
+        // 3. Kiểm tra booking đang chiếm ghế
+        if (bookingSeatRepository.findTakenSeatIds(
+                request.showtimeId,
+                seatIds,
+                now
+            ).isNotEmpty()
+        ) {
+            throw IllegalStateException("Ghế đã có người đặt")
+        }
+
+        // 4. Validate ghế và tạo BookingSeat
+        val bookingSeats = seatIds.map { seatId ->
+            val seat = seatRepository.findById(seatId)
+                .orElseThrow { Exception("Không tìm thấy ghế $seatId") }
+
+            require(seat.auditorium.id == showtime.auditorium.id) {
+                "Ghế $seatId không thuộc phòng chiếu"
+            }
+
+            BookingSeat(
+                seat = seat,
+                booking = null,
+                price = seat.seatType.price
+            )
+        }
+
+        // 5. Backend tự tính tổng tiền
+        val total = bookingSeats.sumOf { it.price.toDouble() }
 
         val booking = Booking(
             user = user,
@@ -94,19 +163,44 @@ class BookingService(
             bookingSeats = bookingSeats,
             expiresAt = LocalDateTime.now().plusMinutes(10)
         )
+
         bookingSeats.forEach { it.booking = booking }
 
-        // trong createBooking, thay 2 dòng tạo qrUrl cũ
+        // 6. Lưu booking
         val savedBooking = bookingRepository.saveAndFlush(booking)
 
         val transferContent = bookingCode.of(savedBooking.id)
-
         savedBooking.qrUrl = generateVietQRUrl(total, transferContent)
 
         val finalBooking = bookingRepository.save(savedBooking)
 
-        return BookingResponse("Đã tạo thanh toán thành công", bookingId = finalBooking.id, qrUrl = finalBooking.qrUrl)
+        // 7. Chuyển SeatHold -> Booking PENDING
+        seatIds.forEach { seatId ->
+            val hold = seatHoldRepo
+                .findSeatHoldBySeatIdAndShowtimeId(
+                    seatId,
+                    request.showtimeId
+                )
+
+            if (hold?.userId == request.userId) {
+                seatHoldRepo.delete(hold)
+            }
+
+            seatEventPublisher.publishAfterCommit(
+                request.showtimeId,
+                seatId,
+                SeatState.HELD_BY_OTHER.code,
+                request.userId
+            )
+        }
+
+        return BookingResponse(
+            "Đã tạo thanh toán thành công",
+            bookingId = finalBooking.id,
+            qrUrl = finalBooking.qrUrl
+        )
     }
+
 
     fun genQRCode(text: String): ByteArray {
         val qrCode = QRCodeWriter()
@@ -133,54 +227,92 @@ class BookingService(
         return byteArrOutputStream.toByteArray()
     }
 
+
     @Transactional
     fun processPayment(p: SepayWebhookPayload): Boolean {
+
         if (p.transferType != null && p.transferType != "in") {
-            log.info("Sepay {}: bỏ qua giao dịch transferType={}", p.id, p.transferType)
+            log.info(
+                "Sepay {}: bỏ qua transferType={}",
+                p.id, p.transferType
+            )
             return false
         }
+
         val bookingId = bookingCode.parse(p.code)
             ?: bookingCode.parse(p.content)
-        if (bookingId == null) {
-            log.warn("Sepay {}: không có mã đặt vé trong '{}'", p.id, p.content)
-            return false
-        }
+            ?: return false
 
-        // Khóa dòng đơn: hai webhook trùng đến cùng lúc sẽ xử lý tuần tự, cái sau thấy status = 1
+        // 1. Thống nhất lock Showtime -> Booking
+        val showtimeId = bookingRepository.findShowtimeId(bookingId)
+            ?: return false
+
+        showtimeRepository.findByIdForUpdate(showtimeId)
+            ?: return false
+
         val booking = bookingRepository.findByIdForUpdate(bookingId)
-        if (booking == null) {
-            log.warn("Sepay {}: không tồn tại booking {}", p.id, bookingId)
-            return false
-        }
+            ?: return false
 
-        val formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
-        val payTime = p.transactionDate?.let { runCatching { LocalDateTime.parse(it, formatter) }.getOrNull() }
-            ?: LocalDateTime.now()
-        val bookingSeats = bookingSeatRepository.findByBookingId(booking.id)
+        val formatter = DateTimeFormatter.ofPattern(
+            "yyyy-MM-dd HH:mm:ss"
+        )
 
-        // Webhook gọi lại: không xử lý lần hai, nhưng nếu lần trước tạo vé lỗi thì tạo bù
+        val payTime = p.transactionDate?.let {
+            runCatching {
+                LocalDateTime.parse(it, formatter)
+            }.getOrNull()
+        } ?: LocalDateTime.now()
+
+        val bookingSeats = bookingSeatRepository
+            .findByBookingId(booking.id)
+
+        // 2. Webhook lặp lại
         if (booking.status == 1) {
-            if (!ticketRepository.existsByBookingId(booking.id)) issueTicket(booking, bookingSeats, payTime)
+            if (!ticketRepository.existsByBookingId(booking.id)) {
+                issueTicket(booking, bookingSeats, payTime)
+            }
             return true
         }
+
+        // 3. Không xác nhận booking đã hủy hoặc hết hạn
+        if (booking.status != 0) {
+            log.warn(
+                "Booking {} không còn PENDING, giao dịch {} cần đối soát",
+                bookingId, p.id
+            )
+            return false
+        }
+
+        // 4. Kiểm tra số tiền
         if (p.transferAmount < booking.total) {
-            log.warn("Booking {} trả thiếu: {} < {}", bookingId, p.transferAmount, booking.total)
+            log.warn("Booking {} thanh toán thiếu", bookingId)
             return false
         }
+
+        // 5. Kiểm tra hết hạn
         if (booking.isExpired()) {
-            log.warn("Booking {} đã hết hạn giữ ghế, cần đối soát/hoàn tiền", bookingId)
+            log.warn("Booking {} đã hết hạn", bookingId)
             return false
         }
 
+        // 6. Xác nhận thanh toán
         booking.status = 1
-        booking.paymentTime = p.transactionDate ?: payTime.format(formatter)
-        bookingSeats.forEach { bookingSeat ->
-            bookingSeat.seat.state = 3
-        }
-        seatRepository.saveAll(bookingSeats.map { it.seat })
-        bookingRepository.save(booking)
+        booking.paymentTime = p.transactionDate
+            ?: payTime.format(formatter)
 
+        // 7. Thông báo trạng thái SOLD sau commit
+        bookingSeats.forEach { bookingSeat ->
+            seatEventPublisher.publishAfterCommit(
+                showtimeId,
+                bookingSeat.seat.id,
+                SeatState.SOLD.code,
+                booking.user.id
+            )
+        }
+
+        // 8. Phát hành vé
         issueTicket(booking, bookingSeats, payTime)
+
         return true
     }
 
@@ -223,6 +355,7 @@ class BookingService(
 data class SeatInfo(
     val row: String, val col: Int
 )
+
 @Component
 class BookingCode(
     @Value("\${payment.content-prefix:SEVQR}")
@@ -243,4 +376,11 @@ class BookingCode(
 
     fun parse(content: String?): Int? =
         content?.let { regex.find(it)?.groupValues?.get(1)?.toIntOrNull() }
+}
+
+object BookingStatus {
+    const val PENDING = 0
+    const val PAID = 1
+    const val CANCELLED = 2
+    const val EXPIRED = 3
 }

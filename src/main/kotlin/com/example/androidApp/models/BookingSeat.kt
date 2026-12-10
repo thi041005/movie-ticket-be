@@ -11,10 +11,6 @@ data class BookingSeat(
     @ManyToOne
     @JoinColumn(name = "booking_id", nullable = false)
     var booking: Booking? = null,
-
-    @OneToOne
-    @JoinColumn(name = "showtime_id", nullable = false)
-    val showtime: Showtime,
     @ManyToOne
     @JoinColumn(name = "seat_id", nullable = false)
     val seat: Seat,

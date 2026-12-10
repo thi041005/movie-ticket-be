@@ -31,10 +31,11 @@ interface BookingRepository : JpaRepository<Booking, Int> {
         @Param("start") start: LocalDateTime,
         @Param("end") end: LocalDateTime,
 
-    ): List<Array<Any>>
+        ): List<Array<Any>>
 
 
-    @Query("""
+    @Query(
+        """
     SELECT m.id, m.title, SUM(b.total)
     FROM Movie m
     JOIN Showtime s ON s.movie.id = m.id
@@ -42,15 +43,28 @@ interface BookingRepository : JpaRepository<Booking, Int> {
     WHERE b.status = 1
     GROUP BY m.id, m.title
     ORDER BY SUM(b.total) DESC
-""")
+    """
+    )
     fun getRevenueByMovies(): List<Array<Any>>
 
+    @Query(
+        """
+    SELECT b.showtime.id
+    FROM Booking b
+    WHERE b.id = :bookingId
+    """
+    )
+    fun findShowtimeId(
+        @Param("bookingId") bookingId: Int
+    ): Int?
 
 }
+
 data class RevenueDTO(
     val date: String,
     val total: Double
 )
+
 data class MovieRevenueDTO(
     val movieId: Int,
     val title: String,

@@ -1,23 +1,13 @@
 package com.example.androidApp.services
 
-import com.example.androidApp.config.SeatStatusUpdate
-import com.example.androidApp.dtos.AllSeatHeld
 import com.example.androidApp.dtos.HoldSeatReq
 import com.example.androidApp.dtos.SeatDTO
-import com.example.androidApp.models.Seat
 import com.example.androidApp.models.SeatHold
 import com.example.androidApp.repositories.*
-import com.example.app02.dto.SeatBookingRequest
 import jakarta.transaction.Transactional
 import org.springframework.stereotype.Service
-import com.google.firebase.database.FirebaseDatabase
-import com.google.firebase.database.MutableData
-import jakarta.transaction.Transaction
-import org.apache.juli.logging.Log
-import org.slf4j.LoggerFactory
 import org.springframework.messaging.simp.SimpMessagingTemplate
 import java.time.LocalDateTime
-import kotlin.reflect.jvm.internal.impl.descriptors.deserialization.PlatformDependentDeclarationFilter.All
 
 @Service
 class SeatService(
@@ -26,124 +16,213 @@ class SeatService(
     private val userRepository: UserRepository,
     private val seatHoldRepo: SeatHoldRepo,
     private val bookingSeatRepository: BookingSeatRepository,
-     val messageTemplate: SimpMessagingTemplate
+    val messageTemplate: SimpMessagingTemplate,
+    private val seatEventPublisher: SeatEventPublisher
+
 ) {
-    fun getSeatsByShowtime(showtimeId: Int, userId: Int): List<SeatDTO> {
+
+    @Transactional()
+    fun getSeatsByShowtime(
+        showtimeId: Int,
+        userId: Int
+    ): List<SeatDTO> {
+
         val showtime = showtimeRepository.findById(showtimeId)
-            .orElseThrow { RuntimeException("Suất chiếu không tồn tại") }
+            .orElseThrow {
+                IllegalArgumentException("Suất chiếu không tồn tại")
+            }
 
-        val seats = seatRepository.findByAuditoriumId(showtime.auditorium.id)
+        val now = LocalDateTime.now()
 
-        val bookingSeats = bookingSeatRepository.findByShowtimeId(showtimeId)
-            .associateBy { it.seat.id }
-        val heldSeats = seatHoldRepo.findSeatHoldByShowtimeId(showtimeId)
-            .filterNot { it.isExpired() }
-            .associateBy { it.seat.id }
+        val bookingsBySeat = bookingSeatRepository
+            .findByShowtimeId(showtimeId)
+            .groupBy { it.seat.id }
 
-        return seats.map { seat ->
-            val bookingSeat= bookingSeats[seat.id]
-            val hold = heldSeats[seat.id]
-            var state = 0
-            var isReserved = false
-            if (bookingSeat != null){
-                val booking = bookingSeat.booking
-                when (booking?.status){
-                    1 -> {
-                        state = 3 // đã thanh toán
-                        isReserved = true
-                    }
-                    0 -> {
-                        state = 1 // người khác đang thanh toán
-                    }
+        val holdsBySeat = seatHoldRepo
+            .findSeatHoldByShowtimeId(showtimeId)
+            .filter { it.holdTime.isAfter(now) }
+            .groupBy { it.seat.id }
+
+        return seatRepository
+            .findByAuditoriumId(showtime.auditorium.id)
+            .map { seat ->
+
+                val bookingSeats = bookingsBySeat[seat.id].orEmpty()
+                val holds = holdsBySeat[seat.id].orEmpty()
+
+                val sold = bookingSeats.any {
+                    it.booking?.status == 1
                 }
-            }else if (hold != null){
-                state = if (hold.userId == userId) 2 // mình đang giữ
-                else 1 // người khác đang giữ
-                isReserved = false
-            }else state = 0
-            SeatDTO(
-                id = seat.id,
-                row = seat.row,
-                col = seat.col,
-                type = seat.seatType,
-                price = seat.seatType.price,
-                state = state
 
-            )
-        }
+                val pending = bookingSeats.any {
+                    val booking = it.booking
+
+                    booking?.status == 0 &&
+                            booking.expiresAt?.isAfter(now) == true
+                }
+
+                val state = when {
+                    sold -> SeatState.SOLD.code
+
+                    pending -> SeatState.HELD_BY_OTHER.code
+
+                    holds.any { it.userId != userId } ->
+                        SeatState.HELD_BY_OTHER.code
+
+                    holds.any { it.userId == userId } ->
+                        SeatState.HELD_BY_ME.code
+
+                    else -> SeatState.AVAILABLE.code
+                }
+
+                SeatDTO(
+                    id = seat.id,
+                    row = seat.row,
+                    col = seat.col,
+                    type = seat.seatType,
+                    price = seat.seatType.price,
+                    state = state
+                )
+            }
     }
-
-
 
 
     fun SeatHold.isExpired(): Boolean {
         return this.holdTime?.isBefore(LocalDateTime.now()) ?: true
     }
 
+
     @Transactional
     fun holdSeat(request: HoldSeatReq): Boolean {
+
+        // 1. Khóa suất chiếu
+        val showtime = showtimeRepository
+            .findByIdForUpdate(request.showtimeId)
+            ?: throw IllegalArgumentException(
+                "Suất chiếu không tồn tại"
+            )
+
+        // 2. Kiểm tra ghế
         val seat = seatRepository.findById(request.seatId)
-            .orElseThrow { Exception("seat no exist") }
-        val showtime = showtimeRepository.findById(request.showtimeId)
-            .orElseThrow { Exception("showtime no exist") }
-        val bookingSeat = bookingSeatRepository.findBySeatIdAndShowtimeId(seat.id, showtime.id)
-        if (bookingSeat != null) return false
+            .orElseThrow {
+                IllegalArgumentException("Ghế không tồn tại")
+            }
 
-        val currentHold = seatHoldRepo.findSeatHoldBySeatIdAndShowtimeId(request.seatId, request.showtimeId)
-        if (currentHold != null && !currentHold.isExpired()) return false
-        currentHold?.let { seatHoldRepo.delete(it) }
-        val newHold = SeatHold(
-            seat = seat,
-            showtime = showtime,
+        require(seat.auditorium.id == showtime.auditorium.id) {
+            "Ghế không thuộc phòng chiếu của suất chiếu"
+        }
 
-            userId = request.userId,
-            holdTime = LocalDateTime.now().plusMinutes(3)
+        val now = LocalDateTime.now()
+
+        // 3. Kiểm tra booking đang chiếm ghế
+        val takenSeats = bookingSeatRepository.findTakenSeatIds(
+            request.showtimeId,
+            listOf(request.seatId),
+            now
         )
-        seatHoldRepo.save(newHold)
-        seat.state = SeatState.HELD.code
-        seatRepository.save(seat)
 
-        val update = SeatStatusUpdate(seat.id, request.showtimeId, SeatState.HELD.code, request.userId)
-       messageTemplate.convertAndSend("/topic/seats${request.showtimeId}", update)
+        if (takenSeats.isNotEmpty()) {
+            return false
+        }
+
+        // 4. Kiểm tra lượt giữ tạm
+        val hold = seatHoldRepo
+            .findSeatHoldBySeatIdAndShowtimeId(
+                request.seatId,
+                request.showtimeId
+            )
+
+        if (hold != null && hold.holdTime.isAfter(now)) {
+            return hold.userId == request.userId
+        }
+
+        // 5. Xóa lượt giữ hết hạn
+        hold?.let {
+            seatHoldRepo.delete(it)
+            seatHoldRepo.flush()
+        }
+
+        // 6. Tạo lượt giữ mới
+        seatHoldRepo.saveAndFlush(
+            SeatHold(
+                seat = seat,
+                showtime = showtime,
+                userId = request.userId,
+                holdTime = now.plusMinutes(3)
+            )
+        )
+
+        // 7. Gửi sự kiện khi commit thành công
+        seatEventPublisher.publishAfterCommit(
+            request.showtimeId,
+            seat.id,
+            SeatState.HELD_BY_OTHER.code,
+            request.userId
+        )
+
         return true
     }
 
+    @Transactional
     fun cancelHold(request: HoldSeatReq): Boolean {
 
-        val currHold = seatHoldRepo.findSeatHoldBySeatIdAndShowtimeId(request.seatId, request.showtimeId)
+        // 1. Khóa suất chiếu
+        showtimeRepository
+            .findByIdForUpdate(request.showtimeId)
             ?: return false
-        val seat = seatRepository.findById(request.seatId)
-            .orElseThrow { Exception("Không tồn tại ghế ${request.seatId}") }
-        println("🟢 [CancelHold] userId trong request: ${request.userId}")
-        println("🟡 [CancelHold] userId đang giữ ghế: ${currHold.userId}")
 
-        return if (currHold.userId == request.userId) {
-            seatHoldRepo.delete(currHold)
-            seat.state = SeatState.AVAILABLE.code
-            seatRepository.save(seat)
+        // 2. Tìm lượt giữ ghế
+        val hold = seatHoldRepo
+            .findSeatHoldBySeatIdAndShowtimeId(
+                request.seatId,
+                request.showtimeId
+            ) ?: return false
 
-            val update = SeatStatusUpdate(seat.id, request.showtimeId, SeatState.AVAILABLE.code, request.userId)
-           messageTemplate.convertAndSend("/topic/seats${request.showtimeId}", update)
-            println("✅ [CancelHold] Hủy giữ ghế thành công.")
-            true
-        } else {
-            println("❌ [CancelHold] userId không khớp => không thể hủy giữ.")
-            false
+        // 3. Kiểm tra quyền sở hữu
+        if (hold.userId != request.userId) {
+            return false
         }
-    }
 
-//    @Transactional
+        // 4. Xóa lượt giữ
+        seatHoldRepo.delete(hold)
+        seatHoldRepo.flush()
+
+        val now = LocalDateTime.now()
+
+        // 5. Kiểm tra ghế đã thuộc booking nào chưa
+        val bookingSeats = bookingSeatRepository
+            .findByShowtimeId(request.showtimeId)
+            .filter { it.seat.id == request.seatId }
+
+        val state = when {
+            bookingSeats.any {
+                it.booking?.status == 1
+            } -> SeatState.SOLD.code
+
+            bookingSeats.any {
+                it.booking?.status == 0 &&
+                        it.booking?.expiresAt?.isAfter(now) == true
+            } -> SeatState.HELD_BY_OTHER.code
+
+            else -> SeatState.AVAILABLE.code
+        }
+
+        // 6. Phát sự kiện sau commit
+        seatEventPublisher.publishAfterCommit(
+            request.showtimeId,
+            request.seatId,
+            state,
+            request.userId
+        )
+
+        return true
+    }
 
 }
 
-//    }
-//        return true
-//        seatHoldRepo.deleteAll(allSeatHeld)
-//        if (allSeatHeld.isEmpty()) return false
-//        val allSeatHeld = seatHoldRepo.findSeatHoldByUserId(request.userId, request.showtimeId)
-//    fun cancelAllHold(request: AllSeatHeld): Boolean{
 enum class SeatState(val code: Int) {
     AVAILABLE(0),
-    HELD(1),
-    BOOKED(2)
+    HELD_BY_OTHER(1),
+    HELD_BY_ME(2),
+    SOLD(3)
 }
