@@ -43,36 +43,36 @@ class TicketService(
 
     }
 
-    fun getAllTicket(id: Int): List<TicketDTO> {
-        val tickets = ticketRepository.findByUserIdOrderByIssuedAtDesc(id)
-        if (tickets.isEmpty()) {
-            throw Exception("Không tìm thấy vé nào cho người dùng có ID: $id")
-        }
+    
+fun getAllTicket(id: Int): List<TicketDTO> {
+    val tickets = ticketRepository.findByUserIdOrderByIssuedAtDesc(id)
 
-        val formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss")
-        return tickets.map {
-            val formattedPayTime = it.issuedAt.format(formatter)
-            val bookingId = it.booking.id
-            val bookingSeats = bookingSeatRepository.findByBookingId(bookingId)
-            val seatInfo =
-                bookingSeats.map { bookingSeat ->
-                    SeatInfo(
-                        row = bookingSeat.seat.row,
-                        col = bookingSeat.seat.col
+    val formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss")
 
-                    )
-                }
-            TicketDTO(
-                movieName = it.booking.showtime.movie.title,
-                audName = it.booking.showtime.auditorium.name,
-                ticketId = it.id,
-                payTime = formattedPayTime,
-                total = it.booking.total,
-                qr = it.qrUrl,
-                seatInfo
+    return tickets.map {
+        val formattedPayTime = it.issuedAt.format(formatter)
+        val bookingId = it.booking.id
+        val bookingSeats = bookingSeatRepository.findByBookingId(bookingId)
+
+        val seatInfo = bookingSeats.map { bookingSeat ->
+            SeatInfo(
+                row = bookingSeat.seat.row,
+                col = bookingSeat.seat.col
             )
         }
+
+        TicketDTO(
+            movieName = it.booking.showtime.movie.title,
+            audName = it.booking.showtime.auditorium.name,
+            ticketId = it.id,
+            payTime = formattedPayTime,
+            total = it.booking.total,
+            qr = it.qrUrl,
+            seat = seatInfo
+        )
     }
+}
+
 }
 
 

@@ -16,16 +16,19 @@ class TicketController(
         return try {
             val ticket = ticketService.getTicket(bookingId)
             ResponseEntity.ok(ticket)
-        }catch (e: Exception){
-            ResponseEntity.badRequest().body(e)
+        }catch (e: Exception) {
+        ResponseEntity.badRequest().body(
+            mapOf("message" to (e.message ?: "Không tìm thấy vé"))
+            )
         }
     }
+    
     @GetMapping("/tickets")
-    fun getAllTicketByUser(@RequestParam("id") id: Int): ResponseEntity<Any>{
+    fun getAllTicketByUser(
+        @RequestParam("id") id: Int
+    ): ResponseEntity<Any> {
         val tickets = ticketService.getAllTicket(id)
-        return if (tickets.isNotEmpty()){
-            ResponseEntity.ok(tickets)
-        }else
-            ResponseEntity.badRequest().body("không tìm thấy ticket nào của ngườu dùng trên")
+        return ResponseEntity.ok(tickets)
     }
+
 }
