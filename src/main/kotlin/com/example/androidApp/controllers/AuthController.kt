@@ -69,6 +69,9 @@ class AuthController(
     fun login(@RequestBody body: LoginDTO, response: HttpServletResponse): ResponseEntity<Any> {
         val user = this.userService.findByEmail(body.email)
             ?: return ResponseEntity.badRequest().body(Message("Không tồn tại người dùng!"))
+            println("LOGIN DEBUG: email=${user.email}")
+    println("LOGIN DEBUG: enabled=${user.enabled}")
+    println("LOGIN DEBUG: passwordMatch=${user.checkPassword(body.password)}")
         if (!user.checkPassword(body.password)) {
             return ResponseEntity.badRequest().body(Message("Mật khẩu không đúng "))
         }
