@@ -1,4 +1,4 @@
-package com.example.androidApp.controllers
+package com.example.androidApp.controllers.admin
 
 import com.example.androidApp.dtos.ScheduleMovieRequestDTO
 import com.example.androidApp.repositories.BookingSeatRepository
@@ -8,14 +8,9 @@ import com.example.androidApp.services.ScheduleResult
 import com.example.androidApp.services.ShowtimeService
 import org.springframework.http.ResponseEntity
 import org.springframework.web.bind.annotation.*
-import java.time.LocalDate
-import java.time.LocalDateTime
-import java.time.LocalTime
-import java.time.format.DateTimeFormatter
-import java.time.format.DateTimeParseException
 
 @RestController
-@RequestMapping("public")
+@RequestMapping("admin")
 class SchedulingController(
     private val showtimeService: ShowtimeService,
     private val bookingSeatRepository: BookingSeatRepository,
