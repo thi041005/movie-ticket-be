@@ -10,6 +10,7 @@ import org.springframework.stereotype.Service
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
+import java.time.ZoneId
 
 data class ScheduleResult(
     val movieId: Int,
@@ -156,15 +157,20 @@ class ShowtimeService(
             "Giờ bắt đầu phải trước giờ kết thúc"
         }
     }
-
     fun getShowtimesByMovieAndDate(
         movieId: Int,
         startTime: LocalDateTime,
         endTime: LocalDateTime
     ): ResponseEntity<List<Showtime>> {
-        val showtimes = showtimeRepository.findByMovieIdAndStartTimeBetween(movieId, startTime, endTime)
-        return ResponseEntity.ok(showtimes)
+        val now = LocalDateTime.now(ZoneId.of("Asia/Ho_Chi_Minh"))
 
+        if (endTime.isBefore(now)) {
+            return ResponseEntity.ok(emptyList())
+        }
+
+        val effectiveStart = if (startTime.isBefore(now)) now else startTime
+        val showtimes = showtimeRepository.findByMovieIdAndStartTimeBetween(movieId, effectiveStart, endTime)
+        return ResponseEntity.ok(showtimes)
     }
 
 
